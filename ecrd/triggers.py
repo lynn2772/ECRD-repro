@@ -33,7 +33,11 @@ class MixedGapTrigger:
     gap_thresh: float = 0.08
     min_k: int = 2
     cooldown: int = 5
+    use_token_filter: bool = True
     last_fire_step: int = -999999
+
+    def reset(self) -> None:
+        self.last_fire_step = -999999
 
     def __call__(
         self,
@@ -48,14 +52,15 @@ class MixedGapTrigger:
             return False
         if step - self.last_fire_step < self.cooldown:
             return False
-        cand_ids: List[int] = list(map(int, list(last_info.get("cand_ids", [])[:1])))
-        if tokenizer is None or not cand_ids:
-            return False
-        try:
-            tok = tokenizer.convert_ids_to_tokens(cand_ids[0])
-        except Exception:
-            return False
-        if not _is_word_start(tok) and not _looks_critical(tok):
-            return False
+        if self.use_token_filter:
+            cand_ids: List[int] = list(map(int, list(last_info.get("cand_ids", [])[:1])))
+            if tokenizer is None or not cand_ids:
+                return False
+            try:
+                tok = tokenizer.convert_ids_to_tokens(cand_ids[0])
+            except Exception:
+                return False
+            if not _is_word_start(tok) and not _looks_critical(tok):
+                return False
         self.last_fire_step = step
         return True

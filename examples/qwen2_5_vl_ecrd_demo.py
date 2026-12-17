@@ -7,13 +7,25 @@ only the model-specific image/chat preprocessing.
 """
 from __future__ import annotations
 import argparse
+import copy
 import os
 import torch
 from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration, LogitsProcessorList
 from qwen_vl_utils import process_vision_info
 
 from ecrd import Evidence, EvidenceScorer, ECRDLogitsProcessor, MixedGapTrigger, GRITClient
+from ecrd.grit_client import resolve_attn_implementation
 from ecrd.prompts import GLOBAL_DESCRIPTION_PROMPT
+
+
+def _greedy_gen_config(model, max_new_tokens: int):
+    gen_cfg = copy.deepcopy(model.generation_config)
+    gen_cfg.do_sample = False
+    gen_cfg.max_new_tokens = max_new_tokens
+    gen_cfg.temperature = None
+    gen_cfg.top_p = None
+    gen_cfg.top_k = None
+    return gen_cfg
 
 
 def build_messages(image: str, question: str):
@@ -33,7 +45,7 @@ def generate_global_description(model, processor, image: str, question: str, max
     chat = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
     img_inputs, vid_inputs = process_vision_info(messages)
     inputs = processor(text=[chat], images=img_inputs, videos=vid_inputs, padding=True, return_tensors="pt").to(model.device)
-    out = model.generate(**inputs, do_sample=False, max_new_tokens=max_new_tokens, use_cache=True)
+    out = model.generate(**inputs, generation_config=_greedy_gen_config(model, max_new_tokens), use_cache=True)
     return processor.batch_decode(out[:, inputs.input_ids.shape[1]:], skip_special_tokens=True, clean_up_tokenization_spaces=False)[0].strip()
 
 
@@ -46,15 +58,23 @@ def main():
     ap.add_argument("--grit-model", default="yfan1997/GRIT-20-Qwen2.5-VL-3B")
     ap.add_argument("--delta", type=float, default=0.08)
     ap.add_argument("--max-new-tokens", type=int, default=512)
+    ap.add_argument("--attn-implementation", default="auto", choices=["auto", "sdpa", "flash_attention_2", "eager"])
+    ap.add_argument("--grit-load-in-4bit", action="store_true")
+    ap.add_argument("--grit-load-in-8bit", action="store_true")
+    ap.add_argument("--max-pixels", type=int, default=None)
     args = ap.parse_args()
 
     image_uri = args.image if args.image.startswith("file://") else "file://" + os.path.abspath(args.image)
-    processor = AutoProcessor.from_pretrained(args.model, trust_remote_code=True)
+    proc_kwargs = {"trust_remote_code": True}
+    if args.max_pixels is not None:
+        proc_kwargs["max_pixels"] = args.max_pixels
+    processor = AutoProcessor.from_pretrained(args.model, **proc_kwargs)
+    attn_impl = resolve_attn_implementation(args.attn_implementation)
     model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
         args.model,
         torch_dtype=torch.bfloat16,
         device_map="auto",
-        attn_implementation="flash_attention_2",
+        attn_implementation=attn_impl,
         trust_remote_code=True,
     ).eval()
 
@@ -65,7 +85,14 @@ def main():
     proc = ECRDLogitsProcessor(scorer=scorer, tokenizer=processor.tokenizer, min_k=1, max_k=64)
 
     if args.use_grit:
-        grit = GRITClient(model_id=args.grit_model, torch_dtype=torch.bfloat16)
+        grit = GRITClient(
+            model_id=args.grit_model,
+            torch_dtype=torch.bfloat16,
+            attn_implementation=attn_impl,
+            load_in_4bit=args.grit_load_in_4bit,
+            load_in_8bit=args.grit_load_in_8bit,
+            max_pixels=args.max_pixels,
+        )
         def hook(image, question, prefix_text, candidates):
             return grit.decide_next_token(
                 image=image,
@@ -88,9 +115,8 @@ def main():
     inputs = processor(text=[chat], images=img_inputs, videos=vid_inputs, padding=True, return_tensors="pt").to(model.device)
     gen = model.generate(
         **inputs,
-        do_sample=False,
+        generation_config=_greedy_gen_config(model, args.max_new_tokens),
         use_cache=True,
-        max_new_tokens=args.max_new_tokens,
         logits_processor=LogitsProcessorList([proc]),
     )
     text = processor.batch_decode(gen[:, inputs.input_ids.shape[1]:], skip_special_tokens=True, clean_up_tokenization_spaces=False)[0]

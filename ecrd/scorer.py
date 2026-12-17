@@ -1,6 +1,7 @@
 from __future__ import annotations
 from typing import List, Optional, Any, Dict
 import math
+import time
 import torch
 import torch.nn.functional as F
 from .evidence import Evidence
@@ -40,10 +41,19 @@ class EvidenceScorer:
         self.agg_tau = float(agg_tau)
         self.max_prefix_len = int(max_prefix_len)
         if device is None:
-            try:
-                self.device = str(next(self.backend_model.parameters()).device)
-            except Exception:
-                self.device = "cuda" if torch.cuda.is_available() else "cpu"
+            resolved = None
+            model_dev = getattr(self.backend_model, "device", None)
+            if model_dev is not None and str(model_dev) != "meta":
+                resolved = str(model_dev)
+            if resolved is None:
+                try:
+                    for p in self.backend_model.parameters():
+                        if str(p.device) != "meta":
+                            resolved = str(p.device)
+                            break
+                except Exception:
+                    pass
+            self.device = resolved or ("cuda" if torch.cuda.is_available() else "cpu")
         else:
             self.device = device
         try:
@@ -53,12 +63,29 @@ class EvidenceScorer:
         self._bank: List[Dict[str, torch.Tensor]] = []
         self._vocab_size: Optional[int] = None
         self._evidences: List[Evidence] = []
+        self.add_evidence_time_sec: float = 0.0
+        self.score_time_sec: float = 0.0
+        self.score_calls: int = 0
+        self.evidence_token_counts: List[int] = []
+        self.truncated_evidences: int = 0
+
+    def reset(self) -> None:
+        self._bank.clear()
+        self._evidences.clear()
+        self.add_evidence_time_sec = 0.0
+        self.score_time_sec = 0.0
+        self.score_calls = 0
+        self.evidence_token_counts.clear()
+        self.truncated_evidences = 0
+
+    clear = reset
 
     @torch.inference_mode()
     def add_evidence(self, ev: Evidence) -> None:
         text = (ev.text or "").strip()
-        if not text:
+        if not text or text.lower() == "none":
             return
+        t0 = time.perf_counter()
         tok = self.tokenizer(text=[text], return_tensors="pt", padding=False, add_special_tokens=True)
         input_ids = tok["input_ids"].to(self.device)
         attn_mask = tok.get("attention_mask")
@@ -66,7 +93,7 @@ class EvidenceScorer:
             attn_mask = attn_mask.to(self.device)
 
         model = self.backend_model
-        orig_use_cache = getattr(model.generation_config, "use_cache", None)
+        orig_use_cache = getattr(getattr(model, "generation_config", None), "use_cache", None)
         try:
             if orig_use_cache is not None:
                 model.generation_config.use_cache = False
@@ -81,11 +108,15 @@ class EvidenceScorer:
         if self._vocab_size is None:
             self._vocab_size = V
         L_eff = min(L, self.max_prefix_len)
+        self.evidence_token_counts.append(L)
+        if L > self.max_prefix_len:
+            self.truncated_evidences += 1
         logits = logits[:, :L_eff, :]
         logp = F.log_softmax(logits.to(dtype=torch.float32), dim=-1)
         nll = (-logp).squeeze(0).to("cpu").to(torch.float16)
         self._bank.append({"id": ev.id, "nll": nll})
         self._evidences.append(ev)
+        self.add_evidence_time_sec += time.perf_counter() - t0
 
     def get_evidences(self) -> List[Evidence]:
         return list(self._evidences)
@@ -95,6 +126,7 @@ class EvidenceScorer:
 
     @torch.no_grad()
     def score_token_ids(self, prefix_ids: torch.Tensor, cand_idx: torch.Tensor) -> torch.Tensor:
+        t0 = time.perf_counter()
         if cand_idx.dim() == 0:
             cand_idx = cand_idx.unsqueeze(0)
         cand_idx = cand_idx.to(dtype=torch.long)
@@ -123,7 +155,10 @@ class EvidenceScorer:
         S = torch.stack(per_e_scores, dim=0)
         tau = max(self.agg_tau, 1e-6)
         log_mean = torch.logsumexp(-S / tau, dim=0) - math.log(E)
-        return (-tau * log_mean).to(device=prefix_ids.device, dtype=torch.float32)
+        out = (-tau * log_mean).to(device=prefix_ids.device, dtype=torch.float32)
+        self.score_calls += 1
+        self.score_time_sec += time.perf_counter() - t0
+        return out
 
     @torch.no_grad()
     def score_token_strs(self, token_strs: List[str]) -> torch.Tensor:

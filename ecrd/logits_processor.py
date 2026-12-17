@@ -1,6 +1,7 @@
 from __future__ import annotations
 from typing import Optional, List, Dict, Any
 import os
+import time
 import traceback
 import torch
 from transformers import LogitsProcessor, PreTrainedTokenizerBase
@@ -105,6 +106,31 @@ class ECRDLogitsProcessor(LogitsProcessor):
         self._question = None
         self._image = None
         self.last_info: List[Dict[str, Any]] = []
+        self.stats: Dict[str, Any] = self._new_stats()
+
+    @staticmethod
+    def _new_stats() -> Dict[str, Any]:
+        return {
+            "total_steps": 0,
+            "reweighted_steps": 0,
+            "grit_triggers": 0,
+            "grit_forced": 0,
+            "grit_evidence_added": 0,
+            "grit_none_evidence": 0,
+            "grit_errors": 0,
+            "grit_time_sec": 0.0,
+            "scorer_time_sec": 0.0,
+            "grit_prompt_tokens": 0,
+            "grit_completion_tokens": 0,
+            "events": [],
+        }
+
+    def reset(self) -> None:
+        self._step = 0
+        self.last_info = []
+        self.stats = self._new_stats()
+        if self._trigger is not None and hasattr(self._trigger, "reset"):
+            self._trigger.reset()
 
     def set_grit_runtime(self, *, hook, trigger, evidence_pool, question: str = "", image: Any = None):
         self._grit_hook = hook
@@ -131,7 +157,12 @@ class ECRDLogitsProcessor(LogitsProcessor):
 
             scorer_i = self._get_scorer(i)
             assert scorer_i is not None, "ECRDLogitsProcessor requires a scorer."
+            t_score0 = time.perf_counter()
             S_i = scorer_i.score_token_ids(input_ids[i:i + 1], cand_idx)
+            self.stats["scorer_time_sec"] += time.perf_counter() - t_score0
+            self.stats["total_steps"] += 1
+            if k_i > 1:
+                self.stats["reweighted_steps"] += 1
 
             vdgd_logits_i = torch.full((V,), self.neg_inf_val, dtype=torch.float32, device=device)
             vdgd_logits_i[cand_idx] = (-S_i / max(self.tau, 1e-6)).to(device=device, dtype=torch.float32)
@@ -179,6 +210,7 @@ class ECRDLogitsProcessor(LogitsProcessor):
             if (self._grit_hook is not None) and (self._trigger is not None):
                 try:
                     if self._trigger(info, input_ids[i:i + 1], self.tokenizer):
+                        self.stats["grit_triggers"] += 1
                         candidates = []
                         for tid in cand_idx.tolist():
                             try:
@@ -195,12 +227,20 @@ class ECRDLogitsProcessor(LogitsProcessor):
                             except Exception:
                                 traceback.print_exc()
 
+                        t_grit0 = time.perf_counter()
                         result = self._grit_hook(
                             image=self._image,
                             question=self._question or "",
                             prefix_text=prefix_text,
                             candidates=candidates,
                         )
+                        grit_dt = time.perf_counter() - t_grit0
+                        self.stats["grit_time_sec"] += grit_dt
+
+                        usage = (result or {}).get("usage") or {}
+                        self.stats["grit_prompt_tokens"] += int(usage.get("prompt_tokens", 0))
+                        self.stats["grit_completion_tokens"] += int(usage.get("completion_tokens", 0))
+
                         forced_id = None
                         if result is not None:
                             if result.get("choice_id") is not None:
@@ -212,16 +252,19 @@ class ECRDLogitsProcessor(LogitsProcessor):
                                         forced_id = int(c["id"])
                                         break
 
+                        ev_text = str((result or {}).get("unified_evidence") or "").strip()
+                        ev_added = False
                         if forced_id is not None:
+                            self.stats["grit_forced"] += 1
                             base_scores = scores[i, :].clone()
                             bias = base_scores.max().detach() + 50.0
                             scores[i, :] = base_scores
                             scores[i, forced_id] = bias
 
-                            ev_text = str(result.get("unified_evidence") or "").strip()
                             if self._ev_pool is not None:
                                 try:
-                                    if ev_text and hasattr(self._ev_pool, "add_evidence"):
+                                    if ev_text and ev_text.lower() != "none" and hasattr(self._ev_pool, "add_evidence"):
+                                        t_add0 = time.perf_counter()
                                         self._ev_pool.add_evidence(Evidence(
                                             id=f"grit-{self._step}",
                                             text=ev_text,
@@ -229,11 +272,29 @@ class ECRDLogitsProcessor(LogitsProcessor):
                                             time_step=self._step,
                                             bbox=None,
                                         ))
+                                        self.stats["scorer_time_sec"] += time.perf_counter() - t_add0
+                                        self.stats["grit_evidence_added"] += 1
+                                        ev_added = True
+                                    elif ev_text.lower() == "none":
+                                        self.stats["grit_none_evidence"] += 1
                                 except Exception:
                                     traceback.print_exc()
                             if _env_flag("ECRD_DEBUG_GRIT", 1) and self._step < self.debug_max:
-                                print(f"[ECRD-GRIT] step={self._step} FORCED id={forced_id} ev='{ev_text}'")
+                                print(f"[ECRD-GRIT] step={self._step} FORCED id={forced_id} ev='{ev_text}' added={ev_added}")
+
+                        self.stats["events"].append({
+                            "step": self._step,
+                            "k": k_i,
+                            "gap": gap,
+                            "base_top": float(p_sorted[0].item()),
+                            "forced_id": forced_id,
+                            "choice_text": (result or {}).get("choice_text"),
+                            "evidence": ev_text,
+                            "evidence_added": ev_added,
+                            "elapsed_sec": round(grit_dt, 4),
+                        })
                 except Exception as ex:
+                    self.stats["grit_errors"] += 1
                     traceback.print_exc()
                     if self.debug and self._step < self.debug_max:
                         print(f"[ECRD-GRIT] exception: {ex}")

@@ -1,7 +1,10 @@
 from __future__ import annotations
+import copy
+import importlib.util
 import json
 import os
 import re
+import time
 import traceback
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Union
@@ -9,9 +12,22 @@ import torch
 from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration, StoppingCriteria, StoppingCriteriaList
 
 try:
+    from transformers import BitsAndBytesConfig
+except Exception:  # pragma: no cover
+    BitsAndBytesConfig = None
+
+try:
     from qwen_vl_utils import process_vision_info
 except Exception:  # pragma: no cover
     process_vision_info = None
+
+
+def resolve_attn_implementation(attn_implementation: str = "auto") -> str:
+    if attn_implementation and attn_implementation != "auto":
+        return attn_implementation
+    if torch.cuda.is_available() and importlib.util.find_spec("flash_attn") is not None:
+        return "flash_attention_2"
+    return "sdpa"
 
 PROMPT_TEMPLATE = (
     "You are given an image and the tail of a partially generated answer (the text "
@@ -151,14 +167,43 @@ class GRITClient:
         max_prefix_chars: int = 512,
         trace_dir: Optional[str] = None,
         trace_file: str = "grit_trace.jsonl",
+        attn_implementation: str = "auto",
+        device_map: Optional[Union[str, Dict[str, Any]]] = "auto",
+        load_in_4bit: bool = False,
+        load_in_8bit: bool = False,
+        min_pixels: Optional[int] = None,
+        max_pixels: Optional[int] = None,
     ):
+        resolved_attn = resolve_attn_implementation(attn_implementation)
+        load_kwargs: Dict[str, Any] = {
+            "torch_dtype": torch_dtype,
+            "device_map": device_map if device_map is not None else ({"": device} if device is not None else "auto"),
+            "attn_implementation": resolved_attn,
+        }
+        if load_in_4bit or load_in_8bit:
+            if BitsAndBytesConfig is None:
+                raise RuntimeError("bitsandbytes is required for 4-bit/8-bit loading.")
+            if load_in_4bit:
+                load_kwargs["quantization_config"] = BitsAndBytesConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_compute_dtype=torch_dtype if isinstance(torch_dtype, torch.dtype) else torch.bfloat16,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_use_double_quant=True,
+                )
+            else:
+                load_kwargs["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
+
+        self.attn_implementation = resolved_attn
         self.model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
             model_id,
-            torch_dtype=torch_dtype,
-            device_map="auto",
-            attn_implementation="flash_attention_2",
+            **load_kwargs,
         ).eval()
-        self.processor = AutoProcessor.from_pretrained(model_id)
+        proc_kwargs: Dict[str, Any] = {}
+        if min_pixels is not None:
+            proc_kwargs["min_pixels"] = int(min_pixels)
+        if max_pixels is not None:
+            proc_kwargs["max_pixels"] = int(max_pixels)
+        self.processor = AutoProcessor.from_pretrained(model_id, **proc_kwargs)
         self.max_prefix_chars = int(max_prefix_chars)
         self._trace_fp = None
         if trace_dir:
@@ -213,6 +258,7 @@ class GRITClient:
         if process_vision_info is None:
             raise RuntimeError("qwen_vl_utils is required for GRITClient. Install with `pip install qwen-vl-utils`.")
 
+        t0 = time.perf_counter()
         messages = self.build_messages(image, question, prefix_text, candidates)
         prompt_text = messages[0]["content"][1]["text"]
         if debug:
@@ -223,15 +269,20 @@ class GRITClient:
         chat_text = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         img_inputs, vid_inputs = process_vision_info(messages)
         inputs = self.processor(text=[chat_text], images=img_inputs, videos=vid_inputs, padding=True, return_tensors="pt").to(self.model.device)
+        prompt_tokens = int(inputs.input_ids.shape[1])
 
-        gen_cfg = self.model.generation_config
+        gen_cfg = copy.deepcopy(self.model.generation_config)
+        gen_cfg.do_sample = False
         gen_cfg.max_new_tokens = max_new_tokens
-        gen_cfg.temperature = 0.0
-        gen_cfg.top_k = 1
-        gen_cfg.top_p = 0.0
-        stopper = _EndsWithAny(self.processor.tokenizer, ["</answer>"], start_len=int(inputs.input_ids.shape[1]))
+        gen_cfg.temperature = None
+        gen_cfg.top_k = None
+        gen_cfg.top_p = None
+        stopper = _EndsWithAny(self.processor.tokenizer, ["</answer>"], start_len=prompt_tokens)
         gen_ids = self.model.generate(**inputs, generation_config=gen_cfg, stopping_criteria=StoppingCriteriaList([stopper]), use_cache=True)
-        out = self.processor.batch_decode(gen_ids[:, inputs.input_ids.shape[1]:], skip_special_tokens=True, clean_up_tokenization_spaces=False)[0]
+        completion_ids = gen_ids[:, prompt_tokens:]
+        completion_tokens = int(completion_ids.shape[1])
+        out = self.processor.batch_decode(completion_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)[0]
+        elapsed_sec = time.perf_counter() - t0
         out = _strip_leading_bbox_json(out)
         if debug:
             print("[GRIT] raw output:\n", out)
@@ -245,6 +296,7 @@ class GRITClient:
             choice_id = int(candidates[idx]["id"])
             choice_text = str(candidates[idx]["text"])
 
+        usage = {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens}
         self._write_trace({
             "qid": qid,
             "image": image if isinstance(image, str) else "<obj>",
@@ -252,9 +304,19 @@ class GRITClient:
             "raw_output": out,
             "prefix_tail": prefix_tail,
             "candidates": candidates,
+            "usage": usage,
+            "elapsed_sec": round(elapsed_sec, 4),
             "parsed": {"idx": idx, "choice_id": choice_id, "choice_text": choice_text, "evidence": evidence},
         })
-        ret = {"choice_id": choice_id, "choice_text": choice_text, "unified_evidence": evidence, "bboxes": [], "raw_text": out}
+        ret = {
+            "choice_id": choice_id,
+            "choice_text": choice_text,
+            "unified_evidence": evidence,
+            "bboxes": [],
+            "raw_text": out,
+            "usage": usage,
+            "elapsed_sec": elapsed_sec,
+        }
         if return_prompt:
             ret["prompt_text"] = prompt_text
         return ret
