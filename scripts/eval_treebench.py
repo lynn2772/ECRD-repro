@@ -33,6 +33,7 @@ from transformers import AutoProcessor, LogitsProcessorList, Qwen2_5_VLForCondit
 from ecrd import ECRDLogitsProcessor, Evidence, EvidenceScorer, GRITClient, MixedGapTrigger
 from ecrd.grit_client import resolve_attn_implementation
 from ecrd.prompts import GLOBAL_DESCRIPTION_PROMPT
+from vlmeval_matching import can_infer
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -51,7 +52,6 @@ CATEGORY_ALIASES = {
 }
 
 _ANS_RE = re.compile(r"<answer>\s*(.*?)\s*</answer>", re.S | re.I)
-_LETTER_RE = re.compile(r"(?<![A-Za-z])([A-K])(?![A-Za-z])")
 
 SUM_KEYS = [
     "total_sec", "global_desc_sec", "main_gen_sec", "grit_sec", "scorer_sec",
@@ -73,18 +73,24 @@ def greedy_config(model, max_new_tokens: int):
     return cfg
 
 
-def extract_choice(text: str):
+def build_choices(row) -> dict:
+    choices = {}
+    for letter in "ABCDEFGHIJK":
+        text = (row.get(letter) or "").strip().strip("'\"")
+        if text:
+            choices[letter] = text
+    return choices
+
+
+def predict_choice(text: str, choices: dict):
     text = text or ""
     m = _ANS_RE.search(text)
-    seg = m.group(1) if m else text
-    hit = _LETTER_RE.search(seg)
-    if hit:
-        return hit.group(1)
-    if not m:
-        letters = _LETTER_RE.findall(text)
-        if letters:
-            return letters[-1]
-    return None
+    if m:
+        pred = can_infer(m.group(1), choices)
+        if pred:
+            return str(pred).upper()
+    pred = can_infer(text, choices)
+    return str(pred).upper() if pred else None
 
 
 def load_rows(path: Path, category: str, limit: int, seed: int):
@@ -100,7 +106,7 @@ def load_rows(path: Path, category: str, limit: int, seed: int):
 
 
 def build_user_text(row) -> str:
-    return f"{row['question'].strip()}\n\nOptions:/n{row['multi-choice options'].strip()}"
+    return f"Question: {row['question'].strip()}\nOptions://n{row['multi-choice options'].strip()}"
 
 
 def build_messages(image_uri: str, user_text: str):
@@ -183,7 +189,8 @@ def run_question(row, args, model, processor, scorer, proc, grit):
         gen_ids = out[:, main_prompt:]
         text = processor.batch_decode(gen_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)[0]
         main_comp = int(gen_ids.shape[1])
-        pred = extract_choice(text)
+        choices = build_choices(row)
+        pred = predict_choice(text, choices)
 
         rec.update({
             "pred": pred,
@@ -232,6 +239,10 @@ def run_question(row, args, model, processor, scorer, proc, grit):
             os.unlink(tmp.name)
         except OSError:
             pass
+
+
+def current_records(rows, done):
+    return [done[int(r["index"])] for r in rows if int(r["index"]) in done]
 
 
 def summarize(records, meta):
@@ -355,9 +366,9 @@ def main():
                 print(f"[eval] {i}/{len(todo)} idx={rec['index']} pred={rec['pred']} gold={rec['gold']} "
                       f"ok={rec['correct']} t={rec['total_sec']:.1f}s grit={rec['grit_triggers']}/{rec['grit_evidence_added']}",
                       flush=True)
-                summary_path.write_text(json.dumps(summarize(list(done.values()), meta), ensure_ascii=False, indent=2), encoding="utf-8")
+                summary_path.write_text(json.dumps(summarize(current_records(rows, done), meta), ensure_ascii=False, indent=2), encoding="utf-8")
 
-    records = sorted(done.values(), key=lambda r: int(r["index"]))
+    records = current_records(rows, done)
     summary = summarize(records, meta)
     summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     print("[eval] summary:", json.dumps({
