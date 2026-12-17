@@ -11,3 +11,16 @@ runs/
 *.jsonl
 *.log
 .DS_Store
+
+# --- reproduction branch (compshare 4090 48GB) ---
+models/
+data/
+datasets/
+weights/
+checkpoints/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.gguf
