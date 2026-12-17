@@ -106,7 +106,7 @@ def load_rows(path: Path, category: str, limit: int, seed: int):
 
 
 def build_user_text(row) -> str:
-    return f"Question: {row['question'].strip()}\nOptions://n{row['multi-choice options'].strip()}"
+    return f"Question: {row['question'].strip()}\nOptions:\n{row['multi-choice options'].strip()}"
 
 
 def build_messages(image_uri: str, user_text: str):
