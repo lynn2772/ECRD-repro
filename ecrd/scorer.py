@@ -94,6 +94,15 @@ class EvidenceScorer:
 
         model = self.backend_model
         orig_use_cache = getattr(getattr(model, "generation_config", None), "use_cache", None)
+        has_rope_deltas = hasattr(model, "rope_deltas")
+        orig_rope_deltas = getattr(model, "rope_deltas", None)
+        if isinstance(orig_rope_deltas, torch.Tensor):
+            orig_rope_deltas = orig_rope_deltas.clone()
+        inner_model = getattr(model, "model", None)
+        has_inner_rope = inner_model is not None and hasattr(inner_model, "rope_deltas")
+        orig_inner_rope = getattr(inner_model, "rope_deltas", None) if has_inner_rope else None
+        if isinstance(orig_inner_rope, torch.Tensor):
+            orig_inner_rope = orig_inner_rope.clone()
         try:
             if orig_use_cache is not None:
                 model.generation_config.use_cache = False
@@ -101,6 +110,10 @@ class EvidenceScorer:
         finally:
             if orig_use_cache is not None:
                 model.generation_config.use_cache = orig_use_cache
+            if has_rope_deltas:
+                model.rope_deltas = orig_rope_deltas
+            if has_inner_rope:
+                inner_model.rope_deltas = orig_inner_rope
 
         logits = out.logits
         L = int(logits.shape[1])
